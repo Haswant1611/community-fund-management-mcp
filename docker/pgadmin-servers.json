@@ -1,0 +1,13 @@
+{
+  "Servers": {
+    "1": {
+      "Name": "Community Bridge (PostgreSQL)",
+      "Group": "Local Dev",
+      "Host": "postgres",
+      "Port": 5432,
+      "MaintenanceDB": "community_bridge",
+      "Username": "postgres",
+      "SSLMode": "prefer"
+    }
+  }
+}
