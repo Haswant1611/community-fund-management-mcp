@@ -1,0 +1,19 @@
+{
+  "pbtResults": {},
+  "executionHistory": {},
+  "verifiedTestRun": {
+    "command": ".venv\\Scripts\\pytest.exe -v",
+    "database": "PostgreSQL 16 (docker-compose.yml)",
+    "mcpFramework": "fastmcp==4.2.12",
+    "passed": 45,
+    "failed": 0,
+    "durationSeconds": 57.03,
+    "verifiedDate": "2026-12-30"
+  },
+  "verifiedDemoRun": {
+    "command": ".venv\\Scripts\\python.exe -m scripts.demo",
+    "status": "ALL DEMO CASES PASSED",
+    "caseGroups": 11,
+    "durationSeconds": 32
+  }
+}
