@@ -1,130 +1,265 @@
-# Community Bridge — Emergency Assistance Funding MCP Server
+# Community Bridge — Emergency Assistance Funding
 
-A headless Model Context Protocol (MCP) server built with **FastMCP** (`fastmcp==4.2.12`), **FastAPI**, **SQLAlchemy**, and **PostgreSQL 16** that enables nonprofit organizations to manage emergency assistance requests, reserve grant funding atomically, record simulated payments, and inspect append-only audit trails through MCP-compatible AI assistants and clients.
+Imagine a local nonprofit helping families cover urgent rent, utility bills, or bus passes out of limited grant funds. When everything lives in spreadsheets, mistakes happen fast: two managers accidentally approve more than a grant holds, a retry pays the same bill twice, someone uses the wrong account, or one organization peeks at another's records.
 
-## Overview
+**Community Bridge** solves that problem. It is a backend service built with **Python 3.12**, **FastMCP**, **FastAPI**, **SQLAlchemy**, and **PostgreSQL 16** that manages emergency assistance requests safely—whether an AI assistant drives it over **MCP (`stdio`)** or you explore it directly through a **REST API and Swagger UI**.
 
-This system provides a headless MCP server (plus an optional FastAPI HTTP adapter sharing the exact same service layer) for nonprofit staff to:
-- Submit assistance requests for existing participants needing emergency funding (with automatic server-derived `idempotency_key` deduplication — never passed in the request body)
-- Approve or reject pending requests based on available grant funding (with idempotent `approve_request` replay)
-- Record simulated full-amount payments for approved requests
-- Track fund allocation, committed, paid, and available amounts in exact USD (`NUMERIC(12, 2)` in PostgreSQL / `Decimal` in Python)
-- Query requests, participants, funds, summaries, and immutable audit events
+---
 
-The server implements role-based access control for three staff roles (`case_worker`, `program_manager`, `finance_staff`) and enforces strict multi-tenant data isolation between nonprofit organizations.
+## How to Read This Guide
 
-## Features
+- **Just want to see what it does?** Read [How It Works](#how-it-works) and run Option 1 in [Run It Your Way](#run-it-your-way).
+- **Want to click around in a browser?** Jump to [Setup](#getting-set-up) and then open Swagger UI + pgAdmin (Option 2).
+- **Connecting Claude Desktop, Cursor, VS Code, or MCP Inspector?** Go straight to Option 3 under [Run It Your Way](#run-it-your-way).
+- **Reviewing the engineering decisions?** Check [What Keeps Things Safe](#what-keeps-things-safe), [Project Map](#project-map), and the linked specs at the bottom.
 
-- **Multi-tenant data isolation**: Complete data separation between nonprofit organizations (cross-tenant access returns `NOT_FOUND`)
-- **Role-based authorization**: Three staff roles resolved strictly on the server from `staff.staff_code` (`<role>_<nonprofit_id>`)
-- **Auto-increment integer IDs**: Clean sequential `INTEGER` primary and foreign keys (`1, 2, 3...`) across all 7 tables
-- **Atomic budget reservations**: Prevents fund overspending using PostgreSQL row-level locking (`SELECT ... FOR UPDATE`)
-- **State-based workflow & idempotency**: `Pending → Approved/Rejected`, `Approved → Paid`, server-derived `idempotency_key` (`req-<sha256>`) blocking duplicate `create_request` calls (`409 REQUEST_ALREADY_EXISTS`), and idempotent `approve_request` replay
-- **Exact USD decimal arithmetic**: Stored and calculated in exact USD dollars (`NUMERIC(12, 2)` + Python `Decimal`, `CHECK > 0`, never floats, zero `*_cents` columns or outputs)
-- **Clear validation errors**: Centralized error translator surfaces exact messages directly in `error.message` (e.g., `"Amount must be greater than zero."`)
-- **Append-only audit trail**: Immutable `audit_events` written in the same transaction as every state change
-- **MCP protocol compliance**: Third-party `fastmcp==4.2.12` over `stdio` (`show_banner=False`, logs routed strictly to `stderr`, role-based FastMCP `tags`)
-- **Shared HTTP adapter**: FastAPI application with Swagger UI global auth (`StaffIdentityHeader`, `OAuthBearerToken`) and 8 role-based OpenAPI tag groups
-- **Centralized env loading**: Single `load_dotenv(ENV_FILE, override=False)` in `app/config.py`; all modules read typed settings via `get_settings()`
-- **Opt-in Bearer JWT auth**: `AUTH_MODE=jwt` verifies JWTs via `PyJWT` and maps `sub` to server-side `staff.staff_code` (ignoring forged token claims)
-- **Persistent storage & GUI**: PostgreSQL 16 + pgAdmin 4 (`http://localhost:5050`) via `docker-compose.yml`
-- **Comprehensive testing**: Service, FastAPI, JWT, live PostgreSQL concurrency, and real `stdio` FastMCP end-to-end tests
+---
 
-## Requirements
+## How It Works
 
-- Python `3.12` (managed in `.venv` via `uv`)
-- `uv` (fast Python package manager - https://github.com/astral-sh/uv)
-- Docker (for local PostgreSQL 16 and pgAdmin 4 via `docker-compose.yml`) or an existing PostgreSQL 16 instance
+The project models independent nonprofits sharing one database without ever seeing each other's data. Out of the box, the seed script sets up two nonprofits:
 
-## Installation
+1. **Community Bridge** (`id = 1`) — two grants totaling `$12,500.00` and three participants.
+2. **Harborview Family Aid** (`id = 2`) — one grant of `$5,000.00`, two participants, and one pre-approved `$400.00` request (`id = 1`) so you can immediately verify cross-organization isolation.
 
-1. **Install uv** (if not already installed):
-   ```powershell
-   # On Windows:
-   powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
+### Three People, Three Clear Jobs
 
-   # On macOS/Linux:
-   curl -LsSf https://astral.sh/uv/install.sh | sh
-   ```
+Every action is tied to a real staff record in PostgreSQL, and each staff member has exactly one role:
 
-2. **Open the repository**:
-   ```powershell
-   cd "d:\Community Funding Management"
-   ```
+- **Case Worker (`case_worker_1`, `case_worker_2`)** — looks up participants and funds, and submits new `Pending` requests. Cannot approve, reject, or pay.
+- **Program Manager (`program_manager_1`, `program_manager_2`)** — reviews `Pending` requests and approves or rejects them. Cannot create or pay.
+- **Finance Staff (`finance_staff_1`, `finance_staff_2`)** — records a simulated full-amount payment once for an `Approved` request. Cannot create, approve, or reject.
 
-3. **Create `.env` from template** (required by `docker-compose.yml` and `app/config.py` — no hardcoded passwords in code):
-   ```powershell
-   Copy-Item .env.example .env
-   ```
+Everyone can read requests, participants, funds, funding summaries, and audit events—**but only inside their own nonprofit**.
 
-4. **Start PostgreSQL 16 & pgAdmin 4**:
-   ```powershell
-   docker compose up -d --wait
-   ```
-   - **pgAdmin GUI**: http://localhost:5050 (server `Community Bridge (PostgreSQL)` is pre-registered from `docker/pgadmin-servers.json`; DB password is `POSTGRES_PASSWORD` from `.env`).
+### A Quick Walkthrough With Real Numbers
 
-5. **Create the virtual environment and install pinned dependencies**:
-   ```powershell
-   uv venv --python 3.12 .venv
-   uv pip install --python .venv\Scripts\python.exe -r requirements.txt
-   ```
+Picture **Housing Stability Grant** (`fund_id = 1`) starting with **`$10,000.00`**:
 
-6. **Initialize the database with seed data**:
-   ```powershell
-   .\.venv\Scripts\python.exe -m scripts.seed_reset
-   ```
+| Step | What happens | Who does it | Request status | Committed | Paid | Still available |
+| :--- | :--- | :--- | :--- | ---: | ---: | ---: |
+| 1 | Submit a `$300.00` rent request | `case_worker_1` | `Pending` | `$0.00` | `$0.00` | `$10,000.00` |
+| 2 | Approve that request | `program_manager_1` | `Approved` | `$300.00` | `$0.00` | `$9,700.00` |
+| 3 | Record the simulated payment | `finance_staff_1` | `Paid` | `$0.00` | `$300.00` | `$9,700.00` |
+| 4 | Submit a `$9,800.00` request | `case_worker_1` | `Pending` | `$0.00` | `$300.00` | `$9,700.00` |
+| 5 | Try to approve `$9,800.00` | `program_manager_1` | Still `Pending` *(blocked)* | `$0.00` | `$300.00` | `$9,700.00` |
 
-   This creates:
-   - **2** nonprofit organizations (`1` Community Bridge, `2` Harborview Family Aid)
-   - **6** staff members (IDs `1..6`, 3 per nonprofit — one per role)
-   - **5** participants (`1, 2, 3` in nonprofit `1`; `4, 5` in nonprofit `2`)
-   - **3** grant funds (`1` Housing Stability Grant `$10,000.00`, `2` Transit & Utilities Relief `$2,500.00`, `3` Family Emergency Fund `$5,000.00`)
-   - **1** pre-approved seed request (`id = 1`, `$400.00`) in nonprofit `2` for cross-tenant isolation testing
+Two subtle details make this whole model click:
+1. **Submitting a request does not lock up money.** You can even submit a `$9,800.00` request when only `$9,700.00` is left—the balance check happens at approval time.
+2. **Paying a request does not deduct money twice.** It simply shifts the amount from **committed** to **paid**, so `available` stays `$9,700.00`.
 
-Edit `.env` to override `DATABASE_URL`, `TEST_DATABASE_URL`, `POSTGRES_PASSWORD`, `PGADMIN_DEFAULT_EMAIL`, `PGADMIN_DEFAULT_PASSWORD`, `AUTH_MODE`, `STAFF_ID`, JWT settings, or `LOG_LEVEL`.
+### Request Lifecycle
 
-## Running the Server
+```mermaid
+stateDiagram-v2
+    [*] --> Pending : create_request (case_worker)
+    Pending --> Approved : approve_request (program_manager)
+    Approved --> Approved : approve_request again (safe no-op)
+    Pending --> Rejected : reject_request (program_manager)
+    Approved --> Paid : record_payment (finance_staff)
+    Rejected --> [*]
+    Paid --> [*]
+```
 
-The MCP server communicates over `stdio` using JSON-RPC. Set the `STAFF_ID` environment variable to a fixture `staff_code` (loaded automatically from `.env` if unset in the shell). All application logs go strictly to `stderr` and `show_banner=False` keeps `stdout` clean.
+Requests are immutable once submitted—there is no edit tool or endpoint. If a case worker makes a mistake or a request is rejected, they submit a new one.
 
-### Start the server as a case worker:
+---
+
+## What Keeps Things Safe
+
+A quick tour of the engineering guardrails baked into the app:
+
+- **Exact dollars, never floats.** Every amount is stored as PostgreSQL `NUMERIC(12, 2)` and handled in Python as `Decimal("0.01")`. Floats, booleans, zero, negative numbers, values over `$1,000,000.00`, and anything past two decimal places are rejected cleanly (for example, `"0.00"` responds with `"Amount must be greater than zero."`).
+- **Live derived balances.** We never store a mutable "remaining balance" column that could drift out of sync. Balances are calculated straight from `funds`, `Approved` requests, and `payments`, so `committed + paid + available` always equals `allocated`.
+- **No overspending under race conditions.** Approving and paying run inside ACID transactions with PostgreSQL row-level locks (`SELECT ... FOR UPDATE`) on both the request and the fund. If two managers approve `$2,000.00` each from a `$2,500.00` fund at the exact same moment, one succeeds and the other gets `INSUFFICIENT_FUNDS`.
+- **Duplicate protection without client guesswork.**
+  - On `create_request`, the server builds a deterministic SHA-256 fingerprint (`req-<sha256[:32]>`) from the nonprofit, participant, fund, category, normalized purpose, and amount. Clients cannot pass their own `idempotency_key` (`422 VALIDATION_ERROR` if they try). Sending the exact same request twice returns `409 REQUEST_ALREADY_EXISTS` with the existing request ID.
+  - Calling `approve_request` on an already-`Approved` request is safe to repeat—it returns the current request and fund summary without reserving money again or adding a duplicate audit row.
+  - `payments` has a `UNIQUE(request_id)` database constraint, so a second payment attempt always fails with `409 PAYMENT_ALREADY_RECORDED`.
+- **Strict tenant isolation & honest errors.** Every repository query filters by `nonprofit_id`. If someone tries to look up or mutate another nonprofit's record, the API returns `404 NOT_FOUND` so it never confirms whether that ID even exists.
+- **Server-side identity only.** Whether using fixture mode (`STAFF_ID` / `X-Staff-Id`) or opt-in JWT mode (`AUTH_MODE=jwt` on FastAPI), roles and nonprofit membership come strictly from the `staff` table in PostgreSQL. Forged JWT claims or injected `role` / `nonprofit_id` arguments are ignored or rejected.
+- **Clean audit trail.** Every committed create, approval, rejection, and payment writes an immutable row to `audit_events` inside the **same database transaction**. If an action rolls back, no stray audit entry is left behind.
+- **One shared core.** Both the FastMCP server (`app/mcp/`) and FastAPI (`app/main.py`) are thin wrappers over `FundingService`. In fact, `app/mcp/` has zero SQLAlchemy or database imports.
+
+---
+
+## Architecture at a Glance
+
+```mermaid
+flowchart TD
+    MCP["MCP Client / AI Assistant\n(stdio JSON-RPC)"] <--> FastMCP["FastMCP Server\napp/mcp/ (12 tools)"]
+    HTTP["Browser / curl / Swagger UI\n(HTTP JSON)"] <--> FastAPI["FastAPI App\napp/main.py (14 routes)"]
+
+    FastMCP --> Shared["Shared Error Translator, Schemas & Auth\napp/error_handler.py · app/schemas/ · app/auth/"]
+    FastAPI --> Shared
+    Shared --> Services["Business Services\nFundingService → Directory · Request · Payment · Audit"]
+    Services --> Repos["Tenant-Scoped Repositories\napp/repositories/ (SELECT ... FOR UPDATE)"]
+    Repos --> PG[("PostgreSQL 16\n7 tables · NUMERIC(12,2)")]
+```
+
+Notice how all logs from `app/config.py` go strictly to `stderr`, and FastMCP starts with `show_banner=False`. That keeps `stdout` spotless for MCP JSON-RPC messages.
+
+---
+
+## Getting Set Up
+
+You only need **Python 3.12** and **Docker** (for PostgreSQL 16 and pgAdmin 4). If you already have PostgreSQL 16 running somewhere else, just point `DATABASE_URL` in `.env` to it.
+
+### 1. Create your `.env` file
+
+Copy the template and replace the placeholder passwords with whatever local values you like:
+
 ```powershell
-# Windows PowerShell
+# Windows (PowerShell)
+Copy-Item .env.example .env
+```
+
+```bash
+# macOS / Linux
+cp .env.example .env
+```
+
+*(There are no hardcoded passwords in the source code—`app/config.py` loads `.env` once with `override=False`, so explicit shell variables always win.)*
+
+### 2. Start PostgreSQL 16 (and pgAdmin 4)
+
+```bash
+docker compose up -d --wait
+```
+
+- **PostgreSQL 16** listens on `127.0.0.1:5432` (database `community_bridge`).
+- **pgAdmin 4** runs at `http://localhost:5050` with the server already registered from `docker/pgadmin-servers.json`. Sign in using `PGADMIN_DEFAULT_EMAIL` and `PGADMIN_DEFAULT_PASSWORD` from your `.env`.
+
+### 3. Install Python dependencies
+
+Use whichever tool you prefer:
+
+**With `uv`:**
+```powershell
+# Windows (PowerShell)
+uv venv --python 3.12 .venv
+uv pip install --python .venv\Scripts\python.exe -r requirements.txt
+```
+
+```bash
+# macOS / Linux
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+```
+
+**With standard `venv` + `pip`:**
+```powershell
+# Windows (PowerShell)
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+```bash
+# macOS / Linux
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### 4. Seed the database
+
+```powershell
+# Windows (PowerShell)
+.\.venv\Scripts\python.exe -m scripts.seed_reset
+```
+
+```bash
+# macOS / Linux
+.venv/bin/python -m scripts.seed_reset
+```
+
+You can re-run `scripts.seed_reset` anytime you want a clean slate—it drops and recreates all 7 tables and reloads the deterministic demo data:
+
+| Staff Code (`STAFF_ID` / `X-Staff-Id`) | Name | Role | Nonprofit |
+| :--- | :--- | :--- | :--- |
+| `case_worker_1` | Maya Patel | `case_worker` | `1` — Community Bridge |
+| `program_manager_1` | Jordan Lee | `program_manager` | `1` — Community Bridge |
+| `finance_staff_1` | Samira Chen | `finance_staff` | `1` — Community Bridge |
+| `case_worker_2` | Priya Nair | `case_worker` | `2` — Harborview Family Aid |
+| `program_manager_2` | Carlos Diaz | `program_manager` | `2` — Harborview Family Aid |
+| `finance_staff_2` | Hannah Kim | `finance_staff` | `2` — Harborview Family Aid |
+
+*(Heads up: raw numbers like `"1"` or unknown codes return `401 IDENTITY_UNKNOWN`.)*
+
+---
+
+## Run It Your Way
+
+Pick whichever workflow feels most natural for what you are trying to do.
+
+### Option 1: Watch the Full Story Automatically (No LLM Needed)
+
+The demo script spins up the real `stdio` FastMCP server across multiple staff accounts and walks through **11 scenarios**—tool discovery, bad identities, validation errors, duplicate prevention, RBAC denials, cross-tenant blocks, approval, idempotent replay, payment, rejection, `$9,800` vs `$9,700` insufficient funds, and the final audit trail:
+
+```powershell
+# Windows (PowerShell)
+.\.venv\Scripts\python.exe -m scripts.demo
+```
+
+```bash
+# macOS / Linux
+.venv/bin/python -m scripts.demo
+```
+
+When everything passes, you will see `=== ALL DEMO CASES PASSED ===`. *(It resets the database first, so only run it against local dev/test data.)*
+
+### Option 2: Click Around in Swagger UI (FastAPI)
+
+Start the HTTP server:
+
+```powershell
+# Windows (PowerShell)
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+```bash
+# macOS / Linux
+.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+Open **`http://127.0.0.1:8000/docs`**:
+1. Click **Authorize** at the top right.
+2. Enter a `staff_code` such as `case_worker_1` under **`StaffIdentityHeader` (`X-Staff-Id`)**.
+3. Try `GET /whoami`, `GET /participants`, `GET /funds`, and `POST /requests`.
+4. Switch **Authorize** to `program_manager_1` to approve or reject, then to `finance_staff_1` to record payment.
+
+Prefer `curl`? Here is a quick example:
+
+```bash
+curl -X POST http://127.0.0.1:8000/requests \
+  -H "Content-Type: application/json" \
+  -H "X-Staff-Id: case_worker_1" \
+  -d '{"participant_id":1,"fund_id":1,"category":"rent","purpose":"Emergency rent help","amount_usd":"300.00"}'
+```
+
+*(Using Windows PowerShell 5.1 with `curl.exe`? PowerShell strips inner double quotes, so pipe the JSON instead—see [Troubleshooting](#troubleshooting).)*
+
+### Option 3: Connect an MCP Client (`stdio`)
+
+**Start the server directly** (useful for sanity checks):
+```powershell
+# Windows (PowerShell)
 $env:STAFF_ID="case_worker_1"
 .\.venv\Scripts\python.exe -m app.mcp.server
 ```
 
 ```bash
-# macOS/Linux
+# macOS / Linux
 STAFF_ID=case_worker_1 .venv/bin/python -m app.mcp.server
 ```
 
-### Start the optional FastAPI HTTP server:
-```powershell
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
-```
-Open **Swagger UI** at http://127.0.0.1:8000/docs, click **Authorize**, and enter `X-Staff-Id` (e.g. `case_worker_1`) in `StaffIdentityHeader` (or `Authorization: Bearer <jwt>` in `OAuthBearerToken` when `AUTH_MODE=jwt`).
-
-### Available fixture identities:
-- `case_worker_1` (`staff.id = 1`) - Maya Patel (`case_worker`) at Community Bridge (nonprofit `1`)
-- `program_manager_1` (`staff.id = 2`) - Jordan Lee (`program_manager`) at Community Bridge (nonprofit `1`)
-- `finance_staff_1` (`staff.id = 3`) - Samira Chen (`finance_staff`) at Community Bridge (nonprofit `1`)
-- `case_worker_2` (`staff.id = 4`) - Priya Nair (`case_worker`) at Harborview Family Aid (nonprofit `2`)
-- `program_manager_2` (`staff.id = 5`) - Carlos Diaz (`program_manager`) at Harborview Family Aid (nonprofit `2`)
-- `finance_staff_2` (`staff.id = 6`) - Hannah Kim (`finance_staff`) at Harborview Family Aid (nonprofit `2`)
-
-*(Security: Role and nonprofit are read exclusively from the `staff` table by exact `staff_code` lookup — never parsed from the header string. Raw numbers like `"1"` or unknown codes return `401 IDENTITY_UNKNOWN`.)*
-
-### Connecting with an MCP client:
-
-The server is designed to work with MCP-compatible clients like Claude Desktop, Cursor, VS Code, or MCP Inspector. Configure your MCP client to connect via `stdio` and set the `STAFF_ID` environment variable.
-
-Inspect interactively with MCP Inspector:
+**Explore interactively with MCP Inspector:**
 ```powershell
 npx @modelcontextprotocol/inspector -e STAFF_ID=case_worker_1 .\.venv\Scripts\python.exe -m app.mcp.server
 ```
 
-Example MCP client configuration (e.g., for Claude Desktop / Cursor / VS Code):
+**Add to Claude Desktop, Cursor, or VS Code:**
 ```json
 {
   "mcpServers": {
@@ -141,226 +276,100 @@ Example MCP client configuration (e.g., for Claude Desktop / Cursor / VS Code):
 }
 ```
 
-## Running Tests
+On macOS/Linux, point `command` to `/path/to/repo/.venv/bin/python` and update `cwd`. Change `STAFF_ID` (or register separate server entries) to act as `program_manager_1` or `finance_staff_1`.
 
-Ensure PostgreSQL 16 is running (`docker compose up -d --wait`). The test suite automatically creates and resets `community_bridge_test`.
+### Option 4: Run Tests, Lint & Type Checks
 
-### Run all tests:
+With PostgreSQL running (`docker compose up -d --wait`), `pytest` automatically creates and resets a separate `<db_name>_test` database (or whatever you put in `TEST_DATABASE_URL`):
+
 ```powershell
-.\.venv\Scripts\pytest.exe
-```
-
-### Run specific test modules:
-```powershell
-.\.venv\Scripts\pytest.exe tests/test_service.py
-.\.venv\Scripts\pytest.exe tests/test_api.py
-.\.venv\Scripts\pytest.exe tests/test_jwt_auth.py
-.\.venv\Scripts\pytest.exe tests/test_mcp_e2e.py
-```
-
-### Run with verbose output:
-```powershell
+# Full suite (45 tests: service, concurrency, API, JWT, and real stdio MCP E2E)
 .\.venv\Scripts\pytest.exe -v
+
+# Individual modules
+.\.venv\Scripts\pytest.exe tests/test_service.py -v
+.\.venv\Scripts\pytest.exe tests/test_api.py -v
+.\.venv\Scripts\pytest.exe tests/test_jwt_auth.py -v
+.\.venv\Scripts\pytest.exe tests/test_mcp_e2e.py -v
+
+# Coverage, linting, formatting, and static types
+.\.venv\Scripts\pytest.exe --cov=app --cov-report=term-missing
+.\.venv\Scripts\ruff.exe check .
+.\.venv\Scripts\ruff.exe format --check .
+.\.venv\Scripts\mypy.exe app
 ```
 
-Verified result: **45 passed, 0 failed** (`57.03s`, `fastmcp==4.2.12` + live PostgreSQL 16).
+> **Verification note:** In the latest `2026-12-31` check, `ruff check .`, `ruff format --check .` (`56 files already formatted`), and `mypy app` (`42 source files` clean) all passed. Running `pytest -v` without PostgreSQL started reports `25 passed, 20 errors` (connection refused on `127.0.0.1:5432`). A prior full run against live PostgreSQL 16 recorded in [docs/TRACEABILITY.md](docs/TRACEABILITY.md) (`2026-12-30`) passed **`45/45`** tests and completed `scripts/demo.py` cleanly.
 
-### Run with coverage report:
-```powershell
-.\.venv\Scripts\pytest.exe --cov=app --cov-report=html
-```
+---
 
-## Running the Demo
+## Quick Reference: Tools & Endpoints
 
-An LLM-free demonstration script spawns the real `stdio` FastMCP server subprocess across fixture `staff_code` identities to showcase the complete workflow:
+Both surfaces expose the same capabilities—the only difference is that `/health` and `/whoami` are HTTP helpers only (there is **no** `whoami` MCP tool).
 
-```powershell
-.\.venv\Scripts\python.exe -m scripts.demo
-```
+### 12 MCP Tools (`app/mcp/tools.py`)
 
-This demo covers 11 case groups:
-1. Seed reset (integer IDs `1..N`, exact USD balances) and tool discovery (all 12 tools as `case_worker_1`, no `whoami`)
-2. Missing, unknown (`program_manager_999`), and raw-integer (`"1"`) identity rejection
-3. Input validation (`"0.00"` → `"Amount must be greater than zero."`, `"12.345"`, injected `role`)
-4. Request creation with automatic content-based idempotency (`req-<sha256>`), duplicate block (`REQUEST_ALREADY_EXISTS`), and client-supplied `idempotency_key` rejection (`VALIDATION_ERROR`)
-5. RBAC enforcement across all 3 roles (`FORBIDDEN_ROLE`)
-6. Cross-nonprofit isolation (`participant 4`, `fund 3`, seeded `request 1` → `NOT_FOUND`; same payload allowed in nonprofit `2`)
-7. Approval (`Pending → Approved`, atomic reservation `$10,000.00 → $9,700.00`, idempotent re-approve, blocked reject after approve)
-8. Payment (`committed → paid`, available stays `$9,700.00`, duplicate blocked, approve after paid blocked)
-9. Rejection leaving Fund `2` unchanged (`$2,500.00`)
-10. Insufficient funds (`$9,800.00` allowed as `Pending`, blocked on approve with `INSUFFICIENT_FUNDS` when only `$9,700.00` is available)
-11. Final Fund `1` summary and append-only tenant-isolated audit trail (exactly 3 events for Request `2`; `[]` for `program_manager_2`)
+| Tool | Who can call it | What it does | Key inputs |
+| :--- | :--- | :--- | :--- |
+| `create_request` | `case_worker` | Creates a `Pending` request (no money reserved; auto-derives `idempotency_key`) | `participant_id`, `fund_id`, `category`, `purpose`, `amount_usd` |
+| `approve_request` | `program_manager` | Atomically reserves full amount (safe/idempotent if already `Approved`) | `request_id` |
+| `reject_request` | `program_manager` | Rejects a `Pending` request without touching balances | `request_id`, `reason?` |
+| `record_payment` | `finance_staff` | Records full simulated payment once (`committed` → `paid`) | `request_id`, `reference_code?` |
+| `get_request` | All roles | Fetches one request plus its payment record if paid | `request_id` |
+| `list_requests` | All roles | Lists requests in your nonprofit with optional filters | `status?`, `fund_id?`, `participant_id?` |
+| `get_participant` | All roles | Fetches one participant in your nonprofit | `participant_id` |
+| `list_participants` | All roles | Lists or searches participants (`full_name` / `external_ref`) | `query?` |
+| `get_fund` | All roles | Fetches one fund and its live USD balances | `fund_id` |
+| `list_funds` | All roles | Lists all funds and live USD balances in your nonprofit | *(none)* |
+| `get_fund_summary` | All roles | Aggregated `allocated`, `committed`, `paid`, and `available` totals | `fund_id?` |
+| `list_audit_events` | All roles | Reads immutable audit events (newest first) | `request_id?`, `action?`, `limit=50` *(1–200)* |
 
-Verified result: **`=== ALL DEMO CASES PASSED ===`** (`exit 0`, `32s`).
+### 14 FastAPI Endpoints (`app/main.py`)
 
-## Available MCP Tools
+| Method | Path | Who can call it | Matches MCP tool |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/health` | Public | *(HTTP only)* |
+| `GET` | `/whoami` | All roles | *(HTTP only)* |
+| `POST` | `/requests` | `case_worker` | `create_request` |
+| `GET` | `/requests` | All roles | `list_requests` |
+| `GET` | `/requests/{request_id}` | All roles | `get_request` |
+| `POST` | `/requests/{request_id}/approve` | `program_manager` | `approve_request` |
+| `POST` | `/requests/{request_id}/reject` | `program_manager` | `reject_request` |
+| `POST` | `/requests/{request_id}/pay` | `finance_staff` | `record_payment` |
+| `GET` | `/participants` | All roles | `list_participants` |
+| `GET` | `/participants/{participant_id}` | All roles | `get_participant` |
+| `GET` | `/funds` | All roles | `list_funds` |
+| `GET` | `/funds/{fund_id}` | All roles | `get_fund` |
+| `GET` | `/funding-summary` | All roles | `get_fund_summary` |
+| `GET` | `/audit-events` | All roles | `list_audit_events` |
 
-The server exposes **12** MCP tools. *(Note: `whoami` is intentionally exposed as HTTP `GET /whoami` only, not as an MCP tool.)*
+---
 
-### Request Management Tools
+## Environment Variables (`.env.example`)
 
-- **`create_request`** - Create a new `Pending` assistance request (Case Worker only; tags: `case_worker`, `requests`, `write`)
-  - `participant_id`: Integer ID of an existing participant in the caller's nonprofit
-  - `fund_id`: Integer ID of an existing grant fund in the caller's nonprofit
-  - `category`: Enum (`rent`, `utilities`, `transportation`, `other`)
-  - `purpose`: Description of assistance need (3–300 non-whitespace chars)
-  - `amount_usd`: Positive USD decimal string (up to 2 decimal places, e.g., `"300.00"`; max `"$1,000,000.00"`)
-  - *No `idempotency_key` input* — server automatically derives `req-<sha256>` from `nonprofit_id + participant_id + fund_id + category + normalized purpose + amount_usd`; resubmitting the exact same request returns `REQUEST_ALREADY_EXISTS`.
+| Variable | Required? | Default | What it does |
+| :--- | :---: | :--- | :--- |
+| `DATABASE_URL` | **Yes** | — | PostgreSQL connection URL (`postgresql+psycopg://...`). Non-PostgreSQL URLs are rejected. |
+| `TEST_DATABASE_URL` | No | `<db_name>_test` | Dedicated database used by `pytest`. |
+| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | No | `5` / `10` | SQLAlchemy connection pool sizing. |
+| `POSTGRES_PASSWORD` | Yes (Docker) | — | Password for the local PostgreSQL 16 container. |
+| `PGADMIN_DEFAULT_EMAIL` / `PGADMIN_DEFAULT_PASSWORD` | Yes (Docker) | — | Login credentials for local pgAdmin 4 (`http://localhost:5050`). |
+| `AUTH_MODE` | No | `fixture` | `fixture` (default) or `jwt` (opt-in Bearer JWT for FastAPI only). |
+| `STAFF_ID` | Yes (MCP) | — | Staff code identity for the `stdio` MCP server (e.g., `case_worker_1`). |
+| `JWT_ALGORITHM` | If `jwt` | `HS256` | Signing algorithm (`HS*` uses `JWT_SECRET`; asymmetric uses `JWT_PUBLIC_KEY`). |
+| `JWT_SECRET` / `JWT_PUBLIC_KEY` | If `jwt` | — | Verification key matching `JWT_ALGORITHM`. |
+| `JWT_ISSUER` / `JWT_AUDIENCE` | No | — | Optional expected `iss` / `aud` claims. |
+| `API_HOST` / `API_PORT` | No | `127.0.0.1` / `8000` | Configured host/port values (pass explicitly to `uvicorn`). |
+| `LOG_LEVEL` | No | `INFO` | Logging level for `stderr` output. |
 
-- **`approve_request`** - Atomically approve a `Pending` request and reserve funds (Program Manager only; tags: `program_manager`, `requests`, `write`). **Idempotent**: repeating on an already-`Approved` request returns the existing state and fund summary with zero duplicate reservation or audit row.
-  - `request_id`: Integer ID of the request to approve
+> Never commit `.env` or real credentials. All CLI scripts mask the database password before printing URLs.
 
-- **`reject_request`** - Reject a `Pending` request without affecting balances (Program Manager only; tags: `program_manager`, `requests`, `write`)
-  - `request_id`: Integer ID of the request to reject
-  - `reason` (optional): Rejection reason (max 300 chars)
+---
 
-- **`record_payment`** - Record a simulated full-amount payment once for an `Approved` request (Finance Staff only; tags: `finance_staff`, `payments`, `write`)
-  - `request_id`: Integer ID of the approved request to pay
-  - `reference_code` (optional): External/simulated reference code (max 64 chars)
+## Consistent Error Responses
 
-### Query Tools
+Both MCP and FastAPI pass every error through `app/error_handler.py` and return the same JSON shape—no raw tracebacks, no SQL leaks:
 
-Accessible to all staff roles (tags: `all_staff`, `read`, plus domain tag):
-
-- **`get_request`** - Get details for a specific request and its payment record if paid
-  - `request_id`: Integer ID of the request
-
-- **`list_requests`** - List requests with optional filters
-  - `status` (optional): Filter by status (`pending`, `approved`, `rejected`, `paid`)
-  - `fund_id` (optional): Filter by fund
-  - `participant_id` (optional): Filter by participant
-
-- **`get_participant`** - Get details for a specific participant in the caller's nonprofit
-  - `participant_id`: Integer ID of the participant
-
-- **`list_participants`** - List or search participants belonging to the caller's nonprofit
-  - `query` (optional): Search query string
-
-- **`get_fund`** - Get details and live USD balances for a specific fund
-  - `fund_id`: Integer ID of the fund
-
-- **`list_funds`** - List all grant funds and live USD balances for the caller's nonprofit
-
-- **`get_fund_summary`** - Get aggregated fund statistics (`allocated_usd`, `committed_usd`, `paid_usd`, `available_usd`)
-  - `fund_id` (optional): Integer ID of the fund (aggregates all funds in the caller's nonprofit when omitted)
-
-- **`list_audit_events`** - List immutable append-only audit events in the caller's nonprofit
-  - `request_id` (optional): Filter by request ID
-  - `action` (optional): Filter by action name
-  - `limit` (optional): Maximum number of events to return (default `50`)
-
-## Architecture
-
-### Components
-
-```text
-MCP Client (AI Assistant / demo.py)     HTTP Client (REST / Swagger / Pytest)
-                ↓                                       ↓
-   FastMCP Server (app/mcp/)                FastAPI App (app/main.py)
-   - ToolGuardAndErrorMiddleware            - centralized_error_middleware
-   - 12 @mcp_server.tool() funcs            - Global exception handlers
-   - Zero DB / sqlalchemy imports           - 8 role-based OPENAPI_TAGS groups
-                ↓                                       ↓
-               Shared Error Translator (app/error_handler.py)
-                                    ↓
-                 Auth & RBAC Layer (app/auth/)
-                                    ↓
-   Focused Service Layer (app/services/) — Directory, Request, Payment, Audit
-                                    ↓
-   Tenant-Scoped Repositories (app/repositories/) — SELECT ... FOR UPDATE
-                                    ↓
-       SQLAlchemy ORM Models (app/models/, 1 entity per file)
-                                    ↓
-                   PostgreSQL 16 (docker-compose.yml)
-```
-
-### Key Design Decisions
-
-- **FastMCP Framework**: Uses third-party `fastmcp==4.2.12` over `stdio` (`show_banner=False`, logs routed strictly to `stderr`) with zero direct database imports in `app/mcp/`
-- **PostgreSQL 16 + SQLAlchemy**: ACID-compliant persistence with pooled engine, integer auto-increment PKs, and `docker-compose.yml` including pgAdmin 4
-- **Exact USD Decimal Storage**: `NUMERIC(12, 2)` in PostgreSQL and Python `Decimal` throughout (`CHECK > 0`, never floats, zero `*_cents` columns or outputs)
-- **Server-Side Identity Resolution**: Resolves role and nonprofit strictly from `staff.staff_code` (fixture mode via `STAFF_ID` / `X-Staff-Id`) or verified Bearer JWT (`AUTH_MODE=jwt`, ignoring forged claims)
-- **Row-Level Locking**: `SELECT ... FOR UPDATE` prevents race conditions and overspending under concurrent approvals
-- **Auto-Derived Idempotency**: `create_request` computes `req-<sha256>` server-side; `approve_request` supports idempotent replay without duplicate reservations or audit rows
-- **Append-Only Audit Trail**: Immutable `audit_events` written in the same transaction as every state change
-- **Shared Error Translation**: Both FastMCP and FastAPI route exceptions through `app/error_handler.py` for identical canonical JSON payloads
-
-### Request State Machine
-
-```text
-Pending → Approved → Paid
-   ↓         ↺ (idempotent replay)
-Rejected (terminal)
-```
-
-**Allowed transitions:**
-- `Pending → Approved` (requires `available_usd >= amount_usd`)
-- `Approved → Approved` (idempotent replay — no duplicate reservation or audit row)
-- `Pending → Rejected` (leaves funding unchanged)
-- `Approved → Paid` (moves full amount from `committed` → `paid`; `available` unchanged)
-
-**Forbidden transitions** (raise `INVALID_STATE_TRANSITION` or `PAYMENT_ALREADY_RECORDED`):
-- Any transition from `Rejected` or `Paid`
-- `Approved → Rejected`
-- Direct `Pending → Paid`
-- Repeated `record_payment`
-
-### Fund Balance Calculations
-
-Balances are derived dynamically from persisted rows using exact `Decimal` USD:
-- **Allocated**: `funds.allocated_usd` (`NUMERIC(12, 2)`)
-- **Committed**: `SUM(amount_usd)` of requests in `Approved` status
-- **Paid**: `SUM(amount_usd)` of rows in `payments`
-- **Available**: `Allocated - Committed - Paid`
-
-**Invariant**: `committed_usd + paid_usd + available_usd == allocated_usd` and `available_usd >= Decimal("0.00")`.
-
-## Role Permissions
-
-| Operation | Case Worker (`case_worker_*`) | Program Manager (`program_manager_*`) | Finance Staff (`finance_staff_*`) |
-| :--- | :---: | :---: | :---: |
-| `create_request` | ✅ | ❌ | ❌ |
-| `approve_request` | ❌ | ✅ | ❌ |
-| `reject_request` | ❌ | ✅ | ❌ |
-| `record_payment` | ❌ | ❌ | ✅ |
-| Query tools (8) | ✅ | ✅ | ✅ |
-| HTTP `GET /whoami` | ✅ | ✅ | ✅ |
-
-## Database Reset
-
-To reset the database and reload deterministic seed data:
-
-```powershell
-.\.venv\Scripts\python.exe -m scripts.seed_reset
-```
-
-This command:
-- Drops all existing tables
-- Recreates the schema (all 7 tables with sequential integer PKs)
-- Loads fresh synthetic fixture data for both nonprofits
-
-**Warning**: This deletes all existing data. Only use in development/testing.
-
-## Error Handling
-
-All FastMCP tool errors (`is_error: true`) and FastAPI errors share `app/error_handler.py` and return canonical JSON with stable error codes:
-
-- **`IDENTITY_MISSING`** (`401`): Missing `STAFF_ID` / `X-Staff-Id`
-- **`IDENTITY_UNKNOWN`** (`401`): Supplied `staff_code` does not exist
-- **`INVALID_TOKEN`** (`401`): Missing, malformed, expired, or invalid Bearer JWT (`AUTH_MODE=jwt`)
-- **`FORBIDDEN_ROLE`** (`403`): Caller role is not permitted for the action
-- **`NOT_FOUND`** (`404`): Entity does not exist in the caller's nonprofit (prevents ID enumeration)
-- **`METHOD_NOT_ALLOWED`** (`405`): Unsupported HTTP method
-- **`INVALID_STATE_TRANSITION`** (`409`): Disallowed lifecycle transition
-- **`INSUFFICIENT_FUNDS`** (`409`): Not enough available balance to approve
-- **`PAYMENT_ALREADY_RECORDED`** (`409`): Duplicate payment attempt on an already-paid request
-- **`REQUEST_ALREADY_EXISTS`** (`409`): Duplicate `create_request` matching an existing auto-derived `idempotency_key` in the nonprofit
-- **`IDEMPOTENCY_KEY_CONFLICT`** (`409`): Defined in `app/auth/errors.py` (reserved; `create_request` derives keys server-side)
-- **`VALIDATION_ERROR`** (`422`): Invalid input, non-positive/over-precision amount (specific message surfaced directly in `error.message`), or unexpected extra fields (e.g., `role`, `idempotency_key`)
-- **`AUTH_CONFIG_ERROR`** (`500`): Missing JWT verification key/secret when `AUTH_MODE=jwt`
-- **`INTERNAL_ERROR`** (`500`): Unexpected error (full traceback logged to `stderr` only)
-
-Example error response:
 ```json
 {
   "success": false,
@@ -377,217 +386,52 @@ Example error response:
 }
 ```
 
-## Development
+Common codes you may see: `IDENTITY_MISSING` (`401`), `IDENTITY_UNKNOWN` (`401`), `INVALID_TOKEN` (`401`), `FORBIDDEN_ROLE` (`403`), `NOT_FOUND` (`404`), `METHOD_NOT_ALLOWED` (`405`), `INVALID_STATE_TRANSITION` (`409`), `INSUFFICIENT_FUNDS` (`409`), `PAYMENT_ALREADY_RECORDED` (`409`), `REQUEST_ALREADY_EXISTS` (`409`), `VALIDATION_ERROR` (`422`), `AUTH_CONFIG_ERROR` (`500`), and `INTERNAL_ERROR` (`500`).
 
-### Project Structure
+---
+
+## Project Map
 
 ```text
 app/
-├── __init__.py
-├── main.py                   # FastAPI HTTP adapter, Swagger auth & 8 role-based tags
-├── config.py                 # Single load_dotenv() loader, Settings & stderr-only logging
-├── error_handler.py          # Shared canonical error translator (HTTP + FastMCP)
-├── database/
-│   ├── __init__.py
-│   ├── session.py            # Pooled PostgreSQL engine & begin_transaction()
-│   └── seed.py               # Deterministic seed data (IDs 1..N, staff_code, USD Decimal)
-├── models/                   # One ORM entity per module (Integer auto-increment PKs)
-│   ├── __init__.py
-│   ├── enums.py
-│   ├── nonprofit.py
-│   ├── staff.py              # id PK + unique staff_code (<role>_<nonprofit_id>)
-│   ├── participant.py
-│   ├── fund.py               # allocated_usd NUMERIC(12, 2) CHECK > 0
-│   ├── assistance_request.py # amount_usd NUMERIC(12, 2), NOT NULL idempotency_key
-│   ├── payment.py            # amount_usd NUMERIC(12, 2), UNIQUE(request_id)
-│   └── audit_event.py        # append-only audit trail
-├── schemas/                  # Pydantic v2 schemas split by business domain
-│   ├── __init__.py
-│   ├── common.py             # StrictInput, EntityId, parse_usd_amount, format_usd
-│   ├── identity.py           # StaffIdentityOut
-│   ├── participant.py        # Participant lookup schemas
-│   ├── fund.py               # Fund & summary schemas (USD strings only)
-│   ├── request.py            # CreateRequestExternalInput (5 fields), RequestOut
-│   ├── payment.py            # Simulated payment schemas
-│   └── audit.py              # Append-only audit event schemas
-├── repositories/
-│   ├── __init__.py
-│   ├── funding.py            # Tenant-scoped queries + SELECT ... FOR UPDATE (Decimal USD)
-│   └── staff.py              # Staff lookup by unique staff_code
-├── services/
-│   ├── __init__.py
-│   ├── mappers.py            # Pure ORM-to-Pydantic mappers & UTC helper
-│   ├── audit_service.py      # Append-only audit trail service
-│   ├── directory_service.py  # Identity, participant, fund & summary queries
-│   ├── request_service.py    # Auto-derived idempotency_key, create, approve, reject
-│   ├── payment_service.py    # Single-execution simulated payments
-│   ├── funding_service.py    # Thin facade composing focused services
-│   └── runner.py             # Session/identity runner keeping MCP tools DB-free
-├── auth/
-│   ├── __init__.py
-│   ├── errors.py             # Typed AppError hierarchy
-│   ├── jwt_auth.py           # Opt-in Bearer JWT verification (AUTH_MODE=jwt)
-│   └── identity.py           # Server-side staff_code resolution & role guards
-└── mcp/
-    ├── __init__.py
-    ├── tools.py              # 12 @mcp_server.tool() FastMCP definitions with role tags
-    └── server.py             # FastMCP server + ToolGuardAndErrorMiddleware
-
-docker/
-└── pgadmin-servers.json      # Pre-registered pgAdmin server config
-
-scripts/
-├── seed_reset.py             # Standalone repeatable DB reset CLI
-└── demo.py                   # Full 11-group LLM-free FastMCP client demo
-
-tests/
-├── conftest.py               # PostgreSQL test DB fixture (community_bridge_test)
-├── test_service.py           # Lifecycle, USD math, auto idempotency, $9,800 case, audit, concurrency
-├── test_api.py               # FastAPI integration, OpenAPI tags/schemas & centralized errors
-├── test_jwt_auth.py          # Opt-in Bearer JWT verification tests
-└── test_mcp_e2e.py           # Real stdio FastMCP client/server E2E test
-
-.hash/specs/community-bridge-funding/
-├── .config.hash              # Spec metadata (cb-mcp-001)
-├── requirements.md           # EARS requirements & acceptance criteria
-├── design.md                 # Architecture, ERD, tools & security design
-├── tasks.md                  # Completed 9-wave implementation plan
-└── tasks.meta.json           # Verified PostgreSQL + FastMCP test summary
-
-docs/
-└── TRACEABILITY.md           # REQ-xx / EXT-xx → code → test mapping
-
-docker-compose.yml            # PostgreSQL 16 + pgAdmin 4 (localhost:5050)
-pyproject.toml                # Ruff & Mypy configuration
-pytest.ini                    # Pytest configuration
-requirements.txt              # Pinned dependencies
-.env.example                  # Environment variable template
+├── config.py          # Loads .env once, typed Settings, stderr-only logging
+├── error_handler.py   # Shared JSON error translator for FastMCP & FastAPI
+├── main.py            # FastAPI app (14 routes, Swagger auth & 8 OpenAPI tags)
+├── auth/              # staff_code resolution, role guards, opt-in JWT, error types
+├── database/          # PostgreSQL engine, begin_transaction(), deterministic seed data
+├── mcp/               # FastMCP stdio server & 12 tools (zero DB imports)
+├── models/            # 7 SQLAlchemy tables (one entity per file, NUMERIC(12,2) USD)
+├── repositories/      # Staff lookup + tenant-scoped queries with FOR UPDATE locking
+├── schemas/           # Strict Pydantic v2 inputs/outputs (extra="forbid")
+└── services/          # Directory, Request, Payment, Audit, FundingService facade, runner
+docker/                # Pre-registered pgAdmin 4 server config
+docs/                  # TRACEABILITY.md & AI_WORKFLOW.md
+scripts/               # seed_reset.py (DB reset) & demo.py (11-group MCP walkthrough)
+tests/                 # conftest.py, test_service, test_api, test_jwt_auth, test_mcp_e2e
+.hash/specs/           # Structured specification (requirements, design, tasks, meta)
+docker-compose.yml     # PostgreSQL 16 + pgAdmin 4
 ```
 
-### Adding New Tools
-
-1. Add input/output Pydantic v2 schemas in `app/schemas/` (inheriting from `StrictInput` where applicable)
-2. Implement business logic and role guards (`app/auth/identity.py`) in the appropriate service under `app/services/`, writing an audit event if state changes
-3. Register the tool in `app/mcp/tools.py` using `@mcp_server.tool()` with role tags and register its allowed parameter names with `_track(...)`
-4. Keep `app/mcp/` free of direct database or SQLAlchemy imports; errors are translated automatically by `app/error_handler.py`
-5. Add unit, API, and MCP E2E tests covering success and error cases
-
-### Running Linting
-
-```powershell
-.\.venv\Scripts\ruff.exe check .
-.\.venv\Scripts\ruff.exe format --check .
-```
-
-Verified results:
-- `ruff check .` → `All checks passed!`
-- `ruff format --check .` → `54 files already formatted`
-
-### Running Type Checking
-
-```powershell
-.\.venv\Scripts\mypy.exe app
-```
-
-Verified result: `Success: no issues found in 42 source files`
-
-## Testing Strategy
-
-### Service Layer Tests (`test_service.py`)
-- Request state machine transitions, invalid transitions, and retry protection
-- Exact `Decimal` USD parsing, formatting, and balance calculations (including the `$9,800` request after `$300` reserved case)
-- Automatic content-based `idempotency_key` deduplication and rejection of client-supplied `idempotency_key` and extra permission fields
-- Role-based access control, cross-nonprofit isolation, and missing/unknown identity handling
-- Append-only audit events and tenant isolation
-- Concurrent duplicate `create_request` and competing approval tests
-
-### FastAPI Integration Tests (`test_api.py`)
-- Health endpoint and authentication failures
-- Full HTTP lifecycle and cross-tenant protection
-- Auto `idempotency_key` duplicate blocking and input validation
-- Centralized error payloads for HTTP and unexpected errors (including unknown MCP tools)
-
-### JWT Auth Tests (`test_jwt_auth.py`)
-- Valid Bearer JWT maps `sub` to server-side `staff.staff_code` and ignores forged token claims
-- Missing, malformed, expired, and invalid tokens rejected with `INVALID_TOKEN`
-
-### MCP End-to-End Tests (`test_mcp_e2e.py`)
-- Real `stdio` FastMCP client/server end-to-end lifecycle test
-
-### Concurrent Approval Test
-
-The system includes a live PostgreSQL concurrency test verifying atomic budget reservation under race conditions (`test_competing_concurrent_approvals_cannot_overspend` in `tests/test_service.py`):
-
-```python
-def test_competing_concurrent_approvals_cannot_overspend(session_factory):
-    # Setup: Fund 2 ($2,500.00), two pending requests for $2,000.00 each
-    # Execute: Approve both requests concurrently with threading.Barrier(2)
-    # Verify: outcomes == ["approved", "insufficient_funds"]
-    # Verify: committed_usd == "$2,000.00" and available_usd == "$500.00"
-```
-
-This test ensures PostgreSQL `SELECT ... FOR UPDATE` row-level locking prevents overspending when multiple approvals compete for the same fund.
-
-## Production Considerations
-
-**Note**: This implementation already includes PostgreSQL 16 with connection pooling, opt-in Bearer JWT auth (`AUTH_MODE=jwt`), and append-only audit events. For full production deployment, consider:
-
-### Security
-- Enforce `AUTH_MODE=jwt` with asymmetric signing keys (`JWT_PUBLIC_KEY`), strict `JWT_ISSUER`, and `JWT_AUDIENCE` validation
-- Terminate HTTPS/TLS in front of the FastAPI HTTP adapter
-- Add rate limiting on request creation, approval, and payment operations
-- Store database credentials and JWT secrets in a secrets manager
-
-### Scalability
-- Tune SQLAlchemy connection pool sizing for expected concurrency
-- Consider read replicas for heavy query workloads (`list_requests`, `list_funds`, `list_audit_events`)
-- Add caching for read-heavy directory lookups if needed
-
-### Monitoring
-- Ship structured `stderr` logs to a centralized log aggregator
-- Add metrics collection (request counts, error rates, lock wait latency)
-- Set up alerting for `INTERNAL_ERROR`, auth failures, and database connection issues
-
-### Data Management
-- Add versioned database migrations with Alembic instead of `seed_reset`
-- Configure automated PostgreSQL backups and point-in-time recovery
-- Define retention and archival policies for `audit_events` and assistance records
+---
 
 ## Troubleshooting
 
-### Server won't start
-- Verify Python `3.12` virtual environment exists (`.venv\Scripts\python.exe`) and dependencies are installed from `requirements.txt`
-- Verify Docker Desktop and PostgreSQL 16 are running: `docker compose up -d --wait`
-- Confirm container health: `docker compose ps`
-- Confirm `DATABASE_URL` in `.env` matches `docker-compose.yml` (`127.0.0.1:5432`)
-
-### Authentication errors
-- In `AUTH_MODE=fixture`, confirm `STAFF_ID` (MCP) or `X-Staff-Id` (HTTP) is one of the 6 seeded `staff_code` values (`case_worker_1`, `program_manager_1`, `finance_staff_1`, `case_worker_2`, `program_manager_2`, `finance_staff_2`) — raw numbers like `"1"` return `IDENTITY_UNKNOWN`
-- In `AUTH_MODE=jwt`, confirm `Authorization: Bearer <jwt>` is valid, unexpired, and matches `JWT_SECRET`/`JWT_PUBLIC_KEY`, `JWT_ISSUER`, and `JWT_AUDIENCE`
-- Run `.\.venv\Scripts\python.exe -m scripts.seed_reset` if seed data is missing or corrupted
-
-### Tests failing
-- Ensure PostgreSQL 16 is running: `docker compose up -d --wait`
-- Reset database: `.\.venv\Scripts\python.exe -m scripts.seed_reset`
-- Clear pytest cache: `.\.venv\Scripts\pytest.exe --cache-clear`
-
-### JSON decode error with `curl.exe` on Windows PowerShell 5.1
-- PowerShell 5.1 strips inner double quotes when passing `'{"a":"b"}'` to `curl.exe`. Pipe JSON via `-d "@-"`:
+- **PostgreSQL won't connect / tests error during setup:** Make sure Docker is running, then run `docker compose up -d --wait` and check `docker compose ps`. Verify `DATABASE_URL` in `.env` uses the same `POSTGRES_PASSWORD`.
+- **Getting `IDENTITY_UNKNOWN`:** Use one of the 6 seeded `staff_code` strings (`case_worker_1`, `program_manager_1`, `finance_staff_1`, `case_worker_2`, `program_manager_2`, `finance_staff_2`), not a raw number like `"1"`. If the database is empty, run `python -m scripts.seed_reset`.
+- **JSON errors with `curl.exe` on Windows PowerShell 5.1:** PowerShell 5.1 strips inner quotes from `'{"a":"b"}'`. Pipe the JSON instead:
   ```powershell
   '{"participant_id":1,"fund_id":1,"category":"rent","purpose":"Rent help","amount_usd":"300.00"}' | curl.exe -X POST -H "X-Staff-Id: case_worker_1" -H "Content-Type: application/json" -d "@-" http://127.0.0.1:8000/requests
   ```
-- Or use Swagger UI at http://127.0.0.1:8000/docs.
+- **Need to start over cleanly?** Run `.\.venv\Scripts\python.exe -m scripts.seed_reset` (development/testing only—it drops and recreates all tables).
 
-## License
+---
 
-This project is provided as-is for evaluation purposes.
+## Good to Know & Where to Go Next
 
-## Support
+This repo is intentionally scoped as a local, clean, single-currency (`USD`) backend—no frontend UI, no real payment processor, no Alembic migrations yet (`seed_reset` recreates tables), no pagination on non-audit list queries, and `AUTH_MODE=jwt` applies to FastAPI only (local `stdio` MCP uses `STAFF_ID`).
 
-For questions or issues with this implementation, please refer to the project documentation:
-- [.hash/specs/community-bridge-funding/requirements.md](.hash/specs/community-bridge-funding/requirements.md)
-- [.hash/specs/community-bridge-funding/design.md](.hash/specs/community-bridge-funding/design.md)
-- [.hash/specs/community-bridge-funding/tasks.md](.hash/specs/community-bridge-funding/tasks.md)
-- [SPECIFICATION.md](SPECIFICATION.md)
-- [docs/TRACEABILITY.md](docs/TRACEABILITY.md)
-- [docs/AI_WORKFLOW.md](docs/AI_WORKFLOW.md) (AI workflow examples, actual time log, known limitations & deferred work)
+For deeper context, check out:
+- [SPECIFICATION.md](SPECIFICATION.md) — original project spec and revision history
+- [.hash/specs/community-bridge-funding/requirements.md](.hash/specs/community-bridge-funding/requirements.md), [design.md](.hash/specs/community-bridge-funding/design.md), and [tasks.md](.hash/specs/community-bridge-funding/tasks.md) — structured requirements, diagrams, open architectural questions, and task tracking
+- [docs/TRACEABILITY.md](docs/TRACEABILITY.md) — requirement-to-code and test mapping
+- [docs/AI_WORKFLOW.md](docs/AI_WORKFLOW.md) — development workflow notes, limitations, and deferred work
