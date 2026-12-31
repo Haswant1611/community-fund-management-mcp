@@ -1,4 +1,7 @@
 {
+  "projectName": "Community Bridge Funding",
+  "specId": "cb-mcp-001",
+  "specVersion": "3.0",
   "pbtResults": {},
   "executionHistory": {},
   "verifiedTestRun": {
@@ -8,12 +11,292 @@
     "passed": 45,
     "failed": 0,
     "durationSeconds": 57.03,
-    "verifiedDate": "2026-12-30"
+    "verifiedDate": "2026-12-30",
+    "note": "Prior verified run recorded in repo; not re-executed against live PostgreSQL in the 2026-12-31 documentation session."
   },
   "verifiedDemoRun": {
     "command": ".venv\\Scripts\\python.exe -m scripts.demo",
     "status": "ALL DEMO CASES PASSED",
     "caseGroups": 11,
     "durationSeconds": 32
-  }
+  },
+  "currentSessionChecks": {
+    "date": "2026-12-31",
+    "ruffCheck": "passed",
+    "ruffFormatCheck": "56 files already formatted",
+    "mypyApp": "Success: no issues found in 42 source files",
+    "pytest": "25 passed, 20 errors (PostgreSQL unreachable at 127.0.0.1:5432)"
+  },
+  "tasks": [
+    {
+      "id": "TASK-01",
+      "title": "Project configuration, tooling & folder structure",
+      "phase": "Phase 1: Project Foundation",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": [],
+      "requirements": ["NFR-005"]
+    },
+    {
+      "id": "TASK-02",
+      "title": "Pinned dependencies & Python 3.12 environment",
+      "phase": "Phase 1: Project Foundation",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-01"],
+      "requirements": ["NFR-005", "NFR-006"]
+    },
+    {
+      "id": "TASK-03",
+      "title": "Centralized environment configuration & logging",
+      "phase": "Phase 1: Project Foundation",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-02"],
+      "requirements": ["SEC-006", "SEC-007", "NFR-007"]
+    },
+    {
+      "id": "TASK-04",
+      "title": "SQLAlchemy engine, session factory & transaction helper",
+      "phase": "Phase 2: Database Layer",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-03"],
+      "requirements": ["NFR-001", "NFR-004", "NFR-008"]
+    },
+    {
+      "id": "TASK-05",
+      "title": "ORM models, relationships, constraints & indexes",
+      "phase": "Phase 2: Database Layer",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-04"],
+      "requirements": ["FR-001", "FR-002", "FR-003", "FR-004", "FR-005", "FR-008", "FR-012", "BR-007", "BR-011", "NFR-002"]
+    },
+    {
+      "id": "TASK-06",
+      "title": "Local database infrastructure & initialization",
+      "phase": "Phase 2: Database Layer",
+      "priority": "P1",
+      "status": "Completed",
+      "dependencies": ["TASK-04", "TASK-05"],
+      "requirements": ["FR-013", "NFR-002"]
+    },
+    {
+      "id": "TASK-07",
+      "title": "Deterministic seed data for two nonprofits",
+      "phase": "Phase 3: Seed Data",
+      "priority": "P1",
+      "status": "Completed",
+      "dependencies": ["TASK-05", "TASK-06"],
+      "requirements": ["FR-001", "FR-002", "FR-003", "FR-004", "FR-013"]
+    },
+    {
+      "id": "TASK-08",
+      "title": "Standalone repeatable database reset CLI",
+      "phase": "Phase 3: Seed Data",
+      "priority": "P1",
+      "status": "Completed",
+      "dependencies": ["TASK-07"],
+      "requirements": ["FR-013", "SEC-006"]
+    },
+    {
+      "id": "TASK-09",
+      "title": "Server-side fixture identity resolution & role guards",
+      "phase": "Phase 4: Authentication and Authorization",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-05", "TASK-12"],
+      "requirements": ["FR-002", "SEC-001", "SEC-002"]
+    },
+    {
+      "id": "TASK-10",
+      "title": "Opt-in Bearer JWT verification (AUTH_MODE=jwt)",
+      "phase": "Phase 4: Authentication and Authorization",
+      "priority": "P2",
+      "status": "Completed",
+      "dependencies": ["TASK-09", "TASK-11"],
+      "requirements": ["SEC-005"]
+    },
+    {
+      "id": "TASK-11",
+      "title": "Typed auth & domain error definitions",
+      "phase": "Phase 4: Authentication and Authorization",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-01"],
+      "requirements": ["SEC-006"]
+    },
+    {
+      "id": "TASK-12",
+      "title": "Staff identity repository",
+      "phase": "Phase 5: Repository Layer",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-05"],
+      "requirements": ["FR-002", "SEC-001"]
+    },
+    {
+      "id": "TASK-13",
+      "title": "Tenant-scoped funding repository & locking queries",
+      "phase": "Phase 5: Repository Layer",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-05"],
+      "requirements": ["FR-003", "FR-004", "FR-009", "FR-010", "FR-011", "FR-012", "SEC-003", "NFR-003", "NFR-004"]
+    },
+    {
+      "id": "TASK-14",
+      "title": "Validation schemas & pure ORM mappers",
+      "phase": "Phase 6: Business Services",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-05"],
+      "requirements": ["BR-011", "SEC-004", "NFR-005"]
+    },
+    {
+      "id": "TASK-15",
+      "title": "Directory service (participants, funds & funding summary)",
+      "phase": "Phase 6: Business Services",
+      "priority": "P1",
+      "status": "Completed",
+      "dependencies": ["TASK-13", "TASK-14"],
+      "requirements": ["FR-003", "FR-004", "FR-010", "SEC-003", "NFR-004"]
+    },
+    {
+      "id": "TASK-16",
+      "title": "Request service (create, get, list, approve, reject)",
+      "phase": "Phase 6: Business Services",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-09", "TASK-13", "TASK-14", "TASK-18"],
+      "requirements": ["FR-005", "FR-006", "FR-007", "FR-009", "BR-001", "BR-002", "BR-003", "BR-004", "BR-005", "BR-010", "SEC-002", "SEC-003"]
+    },
+    {
+      "id": "TASK-17",
+      "title": "Payment service (single full-amount disbursement)",
+      "phase": "Phase 6: Business Services",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-09", "TASK-13", "TASK-14", "TASK-18"],
+      "requirements": ["FR-008", "BR-006", "BR-007", "BR-008", "BR-009", "SEC-002", "SEC-003"]
+    },
+    {
+      "id": "TASK-18",
+      "title": "Append-only audit service & FundingService facade",
+      "phase": "Phase 6: Business Services",
+      "priority": "P1",
+      "status": "Completed",
+      "dependencies": ["TASK-13", "TASK-14"],
+      "requirements": ["FR-012", "NFR-005", "NFR-007"]
+    },
+    {
+      "id": "TASK-19",
+      "title": "Server-derived idempotency key & duplicate detection",
+      "phase": "Phase 7: Idempotency and Transaction Safety",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-16"],
+      "requirements": ["FR-011", "BR-007", "SEC-004"]
+    },
+    {
+      "id": "TASK-20",
+      "title": "Atomic transactions & concurrent approval/create safety",
+      "phase": "Phase 7: Idempotency and Transaction Safety",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-04", "TASK-16", "TASK-17", "TASK-19"],
+      "requirements": ["NFR-001", "NFR-002", "NFR-003"]
+    },
+    {
+      "id": "TASK-21",
+      "title": "Resolve payload-mismatch & UUID v4 idempotency architectural decision",
+      "phase": "Phase 7: Idempotency and Transaction Safety",
+      "priority": "P2",
+      "status": "Pending",
+      "dependencies": ["TASK-19"],
+      "requirements": ["FR-011"]
+    },
+    {
+      "id": "TASK-22",
+      "title": "FastMCP server initialization & guard middleware",
+      "phase": "Phase 8: MCP Integration",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-03", "TASK-18"],
+      "requirements": ["FR-014", "SEC-004", "SEC-007"]
+    },
+    {
+      "id": "TASK-23",
+      "title": "Register all 12 MCP tools with strict validation & error envelopes",
+      "phase": "Phase 8: MCP Integration",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-15", "TASK-16", "TASK-17", "TASK-18", "TASK-22"],
+      "requirements": ["FR-014", "SEC-004", "SEC-006", "NFR-005"]
+    },
+    {
+      "id": "TASK-24",
+      "title": "FastAPI app, OpenAPI grouping, security schemes & centralized error handling",
+      "phase": "Phase 9: FastAPI Integration",
+      "priority": "P1",
+      "status": "Completed",
+      "dependencies": ["TASK-09", "TASK-10", "TASK-11"],
+      "requirements": ["FR-015", "SEC-005", "SEC-006"]
+    },
+    {
+      "id": "TASK-25",
+      "title": "Expose 14 HTTP endpoints sharing FundingService",
+      "phase": "Phase 9: FastAPI Integration",
+      "priority": "P1",
+      "status": "Completed",
+      "dependencies": ["TASK-15", "TASK-16", "TASK-17", "TASK-18", "TASK-24"],
+      "requirements": ["FR-015", "SEC-001", "SEC-002", "SEC-003"]
+    },
+    {
+      "id": "TASK-26",
+      "title": "Service, validation, RBAC, isolation, idempotency & concurrency tests",
+      "phase": "Phase 10: Testing",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-19", "TASK-20"],
+      "requirements": ["BR-001", "BR-002", "BR-003", "BR-004", "BR-005", "BR-006", "BR-007", "BR-008", "BR-009", "BR-010", "BR-011", "SEC-001", "SEC-002", "SEC-003", "SEC-004", "NFR-001", "NFR-002", "NFR-003", "NFR-006"]
+    },
+    {
+      "id": "TASK-27",
+      "title": "FastAPI integration, JWT auth & real stdio MCP E2E tests",
+      "phase": "Phase 10: Testing",
+      "priority": "P0",
+      "status": "Completed",
+      "dependencies": ["TASK-23", "TASK-25"],
+      "requirements": ["FR-014", "FR-015", "SEC-005", "SEC-006", "SEC-007", "NFR-006"]
+    },
+    {
+      "id": "TASK-28",
+      "title": "Fix stale MCP tool count comment & re-run live PostgreSQL suite",
+      "phase": "Phase 10: Testing",
+      "priority": "P2",
+      "status": "Pending",
+      "dependencies": ["TASK-26", "TASK-27"],
+      "requirements": ["NFR-005", "NFR-006"]
+    },
+    {
+      "id": "TASK-29",
+      "title": "README, MCP client config, demo script, traceability & AI workflow evidence",
+      "phase": "Phase 11: Documentation and Demonstration",
+      "priority": "P1",
+      "status": "Completed",
+      "dependencies": ["TASK-23", "TASK-25", "TASK-26", "TASK-27"],
+      "requirements": ["NFR-006", "NFR-007", "NFR-008"]
+    },
+    {
+      "id": "TASK-30",
+      "title": "Production hardening backlog (deferred past 3-hour scope)",
+      "phase": "Phase 11: Documentation and Demonstration",
+      "priority": "P2",
+      "status": "Pending",
+      "dependencies": ["TASK-28", "TASK-29"],
+      "requirements": ["NFR-008"]
+    }
+  ]
 }
